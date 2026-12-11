@@ -47,7 +47,7 @@ Sync Delay captures system audio from [BlackHole](https://github.com/Existential
 
 Closing the window keeps sync running in the menu bar. Click the menu bar icon to reopen the window or quit.
 
-> **Volume tip:** once the system output is BlackHole, the menu-bar volume no longer reaches your speakers. Use the **Volume** slider on each speaker in Sync Delay to set each speaker's volume.
+> **Volume tip:** once the system output is BlackHole, the menu-bar volume no longer reaches your speakers. Use the **Volume** slider for each speaker in Sync Delay to set its volume.
 
 ## Install
 
