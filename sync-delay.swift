@@ -79,38 +79,40 @@ private func pcmFormat(channels: UInt32, sampleRate: Double) -> AudioStreamBasic
         mChannelsPerFrame: channels, mBitsPerChannel: 32, mReserved: 0)
 }
 
-// SPSC frame ring. `read` is the dry head; the delayed head is `read - delayFrames`.
+// SPSC frame ring. `read` is the live head; output channel c plays `read - channelDelays[c]`.
+private let maxChannels = 32
 private final class AudioRing {
     let capacity: UInt32
     let mask: UInt32
     let samples: UnsafeMutablePointer<Float>
     let producerIndex = UnsafeMutablePointer<Int32>.allocate(capacity: 1)
     let consumerIndex = UnsafeMutablePointer<Int32>.allocate(capacity: 1)
-    let delayFrames = UnsafeMutablePointer<Int32>.allocate(capacity: 1)
-    let channelMask = UnsafeMutablePointer<Int32>.allocate(capacity: 1)
+    let channelDelays = UnsafeMutablePointer<Int32>.allocate(capacity: maxChannels) // frames, written by the main thread
+    private let delaySnapshot = UnsafeMutablePointer<UInt32>.allocate(capacity: maxChannels) // consumer-only copy per callback
     let peaks = UnsafeMutablePointer<Int32>.allocate(capacity: 2) // Float bit patterns, L/R
     let gain = UnsafeMutablePointer<Int32>.allocate(capacity: 1) // Float bit pattern
     private var appliedGain: Float = 1 // consumer-only; ramps toward `gain` to avoid zipper noise
     let maxDelay: UInt32
 
-    init(requestedDelay: UInt32, channelMask initialMask: UInt32) {
+    init() {
         capacity = 524_288 // power of two: about 10.9 sec at 48 kHz
         mask = capacity - 1
         maxDelay = capacity / 2 // reserves history even if the producer gets ahead
         samples = .allocate(capacity: Int(capacity) * 2)
         samples.initialize(repeating: 0, count: Int(capacity) * 2)
-        producerIndex.initialize(to: 0); consumerIndex.initialize(to: 0); delayFrames.initialize(to: 0)
-        channelMask.initialize(to: Int32(bitPattern: initialMask)); peaks.initialize(repeating: 0, count: 2); stats.initialize(repeating: 0, count: 4); gain.initialize(to: Int32(bitPattern: Float(1).bitPattern))
-        setDelay(requestedDelay)
+        producerIndex.initialize(to: 0); consumerIndex.initialize(to: 0)
+        channelDelays.initialize(repeating: 0, count: maxChannels); delaySnapshot.initialize(repeating: 0, count: maxChannels)
+        peaks.initialize(repeating: 0, count: 2); stats.initialize(repeating: 0, count: 4); gain.initialize(to: Int32(bitPattern: Float(1).bitPattern))
     }
-    deinit { samples.deinitialize(count: Int(capacity) * 2); samples.deallocate(); producerIndex.deallocate(); consumerIndex.deallocate(); delayFrames.deallocate(); channelMask.deallocate(); peaks.deallocate(); gain.deallocate(); stats.deallocate() }
+    deinit { samples.deinitialize(count: Int(capacity) * 2); samples.deallocate(); producerIndex.deallocate(); consumerIndex.deallocate(); channelDelays.deallocate(); delaySnapshot.deallocate(); peaks.deallocate(); gain.deallocate(); stats.deallocate() }
 
-    func setDelay(_ frames: UInt32) { atomicStore(delayFrames, min(frames, maxDelay)) }
-    func currentDelay() -> UInt32 { atomicLoad(delayFrames) }
+    /// Sets every output channel's delay in frames; channels past the array play live.
+    func setChannelDelays(_ frames: [UInt32]) {
+        for channel in 0..<maxChannels { atomicStore(channelDelays + channel, channel < frames.count ? min(frames[channel], maxDelay) : 0) }
+    }
     let stats = UnsafeMutablePointer<Int32>.allocate(capacity: 4) // 0 render errors, 1 underruns, 2 drops, 3 overruns
     func bump(_ i: Int) { _ = OSAtomicIncrement32Barrier(stats + i) }
     func setGain(_ value: Float) { atomicStore(gain, value.bitPattern) }
-    func setChannelMask(_ mask: UInt32) { atomicStore(channelMask, mask) }
     func peak(_ channel: Int) -> Float { Float(bitPattern: atomicLoad(peaks + channel)) }
     /// Producer and consumer positions; the watchdog uses them to notice when audio stops flowing.
     func positions() -> (written: UInt32, read: UInt32) { (atomicLoad(producerIndex), atomicLoad(consumerIndex)) }
@@ -145,24 +147,24 @@ private final class AudioRing {
         // the un-delayed channels stay close to real time instead of trailing by seconds.
         let target = frames &+ 512
         if available > max(frames &* 3, 4_096) { read = write &- target; available = target; bump(2) }
-        let delayedMask = atomicLoad(channelMask)
+        for channel in 0..<maxChannels { delaySnapshot[channel] = atomicLoad(channelDelays + channel) }
         let startGain = appliedGain, endGain = Float(bitPattern: atomicLoad(gain))
         appliedGain = endGain
         let count = min(frames, available)
         if count < frames { bump(1) }
-        let delay = currentDelay()
         var baseChannel: UInt32 = 0
         for bufferIndex in 0..<Int(output.pointee.mNumberBuffers) {
             let buffer = bufferAt(output, bufferIndex)
             guard let data = buffer.mData?.assumingMemoryBound(to: Float.self) else { baseChannel += buffer.mNumberChannels; continue }
             for frame in 0..<count {
-                let dry = Int((read &+ frame) & mask) * 2
-                let late = Int((read &+ frame &- delay) & mask) * 2
+                let head = read &+ frame
                 let g = count > 0 ? startGain + (endGain - startGain) * Float(frame) / Float(count) : endGain
                 for channel in 0..<buffer.mNumberChannels {
-                    let index = baseChannel + channel
-                    let pair = index < 32 && (delayedMask >> index) & 1 == 1 ? late : dry
-                    data[Int(frame) * Int(buffer.mNumberChannels) + Int(channel)] = samples[pair + Int(channel & 1)] * g
+                    let index = Int(baseChannel + channel)
+                    let delay = index < maxChannels ? delaySnapshot[index] : 0
+                    let pair = Int((head &- delay) & mask) * 2
+                    // Even channels take the left input, odd channels the right.
+                    data[Int(frame) * Int(buffer.mNumberChannels) + Int(channel)] = samples[pair + (index & 1)] * g
                 }
             }
             baseChannel += buffer.mNumberChannels
@@ -310,9 +312,10 @@ private final class Engine: @unchecked Sendable {
     let captureABL = UnsafeMutablePointer<AudioBufferList>.allocate(capacity: 1)
     let captureStorage = UnsafeMutablePointer<Float>.allocate(capacity: Int(maxFramesPerSlice) * 2)
 
-    init(channelMask: UInt32, sampleRate: Double, delayFrames: UInt32) {
+    init(sampleRate: Double, channelDelays: [UInt32]) {
         self.sampleRate = sampleRate
-        self.ring = AudioRing(requestedDelay: delayFrames, channelMask: channelMask)
+        self.ring = AudioRing()
+        ring.setChannelDelays(channelDelays)
         self.eq = Equalizer(sampleRate: sampleRate)
         captureABL.initialize(to: AudioBufferList(mNumberBuffers: 1, mBuffers: AudioBuffer(mNumberChannels: 2, mDataByteSize: maxFramesPerSlice * 8, mData: captureStorage)))
     }
@@ -383,11 +386,30 @@ private let outputCallback: AURenderCallback = { refCon, _, _, _, frames, ioData
 
 // MARK: Hardware output volume (per physical device inside the selected output)
 
-private struct OutputVolume: Identifiable {
-    let id: String
+/// One physical speaker inside the selected output, with the output channels it occupies.
+private struct OutputDevice: Identifiable {
+    let id: String // device UID
     let name: String
     let deviceID: AudioDeviceID
-    var value: Double
+    let firstChannel: Int
+    let channels: Int
+    let symbol: String
+    var volume: Double? // nil when the device has no volume control
+}
+
+/// An SF Symbol that fits the kind of device: laptop speakers, a Bluetooth speaker, or anything else.
+private func deviceSymbol(_ id: AudioDeviceID) -> String {
+    var address = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyTransportType, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+    var transport: UInt32 = 0; var size = UInt32(4)
+    guard AudioObjectGetPropertyData(id, &address, 0, nil, &size, &transport) == noErr else { return "hifispeaker.fill" }
+    switch transport {
+    case kAudioDeviceTransportTypeBuiltIn: return "laptopcomputer"
+    case kAudioDeviceTransportTypeBluetooth, kAudioDeviceTransportTypeBluetoothLE: return "hifispeaker.fill"
+    case kAudioDeviceTransportTypeHDMI, kAudioDeviceTransportTypeDisplayPort: return "tv"
+    case kAudioDeviceTransportTypeAirPlay: return "airplayaudio"
+    case kAudioDeviceTransportTypeUSB: return "cable.connector"
+    default: return "speaker.wave.2.fill"
+    }
 }
 
 /// Physical devices behind an output: an aggregate's sub-devices, or the device itself.
@@ -556,24 +578,19 @@ private final class MeterModel: ObservableObject {
 
 @MainActor
 private final class SyncDelayModel: ObservableObject {
-    static let defaultDelay = 180.0
     static let maxDelay = 2_000.0
 
     @Published var devices: [DeviceChoice] = []
     @Published var inputUID: String { didSet { UserDefaults.standard.set(inputUID, forKey: "inputUID") } }
-    @Published var outputUID: String { didSet { UserDefaults.standard.set(outputUID, forKey: "outputUID"); reloadOutputVolumes() } }
-    @Published var delayMS: Double {
-        didSet {
-            let clamped = min(Self.maxDelay, max(0, delayMS.isFinite ? delayMS : 0))
-            if clamped != delayMS { delayMS = clamped; return }
-            UserDefaults.standard.set(delayMS, forKey: "delayMS"); applyDelay()
-        }
-    }
-    @Published var delayedChannels: Set<Int> { didSet { UserDefaults.standard.set(delayedChannels.sorted().map(String.init).joined(separator: ","), forKey: "delayedChannels"); applyChannels() } }
+    @Published var outputUID: String { didSet { UserDefaults.standard.set(outputUID, forKey: "outputUID"); reloadOutputs() } }
+    /// Delay in ms for each speaker, keyed by device UID, so every speaker keeps its own setting.
+    @Published private(set) var deviceDelays: [String: Double] { didSet { UserDefaults.standard.set(deviceDelays, forKey: "deviceDelays"); applyDelays() } }
+    /// The speaker that ⌘← / ⌘→ nudge.
+    @Published var selectedOutputUID: String?
     @Published var autoStart: Bool { didSet { UserDefaults.standard.set(autoStart, forKey: "autoStart") } }
     @Published var volume: Double { didSet { UserDefaults.standard.set(volume, forKey: "volume"); applyGain() } }
     @Published var muted = false { didSet { applyGain() } }
-    @Published var outputVolumes: [OutputVolume] = []
+    @Published var outputs: [OutputDevice] = []
     @Published var eqEnabled: Bool { didSet { UserDefaults.standard.set(eqEnabled, forKey: "eqEnabled"); applyEQ() } }
     @Published var eqPreset: String { didSet { UserDefaults.standard.set(eqPreset, forKey: "eqPreset"); if let p = EQPreset.all.first(where: { $0.name == eqPreset }), p.gains != eqGains { eqGains = p.gains } } }
     @Published var eqGains: [Double] { didSet { UserDefaults.standard.set(eqGains, forKey: "eqGains"); if !autoEQ { appliedGains = eqGains; liveGains = eqGains }; applyEQ() } }
@@ -603,16 +620,13 @@ private final class SyncDelayModel: ObservableObject {
 
     var inputDevices: [DeviceChoice] { devices.filter { $0.inputChannels >= 2 } }
     var outputDevices: [DeviceChoice] { devices.filter { $0.outputChannels >= 2 } }
-    /// Channels offered as delay targets: the selected output's channel count, or stereo until one is chosen.
-    var outputChannelCount: Int { min(16, max(2, Int(devices.first(where: { $0.uid == outputUID })?.outputChannels ?? 2))) }
+    var selectedOutput: OutputDevice? { outputs.first { $0.id == selectedOutputUID } ?? outputs.first }
 
     init() {
         let defaults = UserDefaults.standard
         inputUID = defaults.string(forKey: "inputUID") ?? "BlackHole2ch_UID"
         outputUID = defaults.string(forKey: "outputUID") ?? ""
-        delayMS = defaults.object(forKey: "delayMS") as? Double ?? Self.defaultDelay
-        let saved = (defaults.string(forKey: "delayedChannels") ?? "0,1").split(separator: ",").compactMap { Int($0.trimmingCharacters(in: .whitespaces)) }
-        delayedChannels = Set(saved.filter { $0 >= 0 && $0 < 32 })
+        deviceDelays = defaults.dictionary(forKey: "deviceDelays") as? [String: Double] ?? [:]
         autoStart = defaults.bool(forKey: "autoStart")
         volume = defaults.object(forKey: "volume") as? Double ?? 1
         eqEnabled = defaults.bool(forKey: "eqEnabled")
@@ -624,7 +638,7 @@ private final class SyncDelayModel: ObservableObject {
         appliedGains = eqGains
         refreshDevices()
         watchDevices()
-        NotificationCenter.default.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in guard let self else { return }; Task { @MainActor in self.reloadOutputVolumes() } }
+        NotificationCenter.default.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in guard let self else { return }; Task { @MainActor in self.reloadOutputs() } }
         // Audio units often stop delivering audio after sleep; reconnect once the hardware is back.
         NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
             guard let self else { return }
@@ -656,24 +670,65 @@ private final class SyncDelayModel: ObservableObject {
         }
     }
 
-    func reloadOutputVolumes() {
-        guard !outputUID.isEmpty, let all = try? allDevices() else { outputVolumes = []; return }
+    func reloadOutputs() {
+        guard !outputUID.isEmpty, let all = try? allDevices() else { outputs = []; return }
         // One pass over the device list instead of a full re-scan per aggregate member.
         var byUID: [String: (AudioDeviceID, String)] = [:]
         for id in all {
             if let uid = stringProperty(id, kAudioDevicePropertyDeviceUID) { byUID[uid] = (id, stringProperty(id, kAudioObjectPropertyName) ?? "Unknown") }
         }
-        guard let (outputID, _) = byUID[outputUID] else { outputVolumes = []; return }
-        outputVolumes = outputMemberUIDs(outputID, uid: outputUID).compactMap { uid in
-            guard let (id, name) = byUID[uid], let value = hardwareVolume(id) else { return nil }
-            return OutputVolume(id: uid, name: name, deviceID: id, value: value)
+        guard let (outputID, _) = byUID[outputUID] else { outputs = []; return }
+        // An aggregate lays its members' channels out back to back, in sub-device order.
+        var nextChannel = 0
+        outputs = outputMemberUIDs(outputID, uid: outputUID).compactMap { uid in
+            guard let (id, name) = byUID[uid] else { return nil }
+            let channels = Int((try? channelCount(id, scope: kAudioDevicePropertyScopeOutput)) ?? 0)
+            defer { nextChannel += channels }
+            guard channels > 0 else { return nil }
+            return OutputDevice(id: uid, name: name, deviceID: id, firstChannel: nextChannel, channels: channels, symbol: deviceSymbol(id), volume: hardwareVolume(id))
         }
+        migrateChannelDelays()
+        if !outputs.contains(where: { $0.id == selectedOutputUID }) { selectedOutputUID = outputs.first?.id }
+        applyDelays()
     }
 
+    /// Versions before 1.4 had one delay applied to a set of channels. Carry it over to the speakers
+    /// that owned those channels, once.
+    private func migrateChannelDelays() {
+        let defaults = UserDefaults.standard
+        guard !outputs.isEmpty, defaults.object(forKey: "deviceDelays") == nil else { return }
+        let oldDelay = defaults.object(forKey: "delayMS") as? Double ?? 0
+        let oldChannels = Set((defaults.string(forKey: "delayedChannels") ?? "").split(separator: ",").compactMap { Int($0.trimmingCharacters(in: .whitespaces)) })
+        var delays: [String: Double] = [:]
+        for output in outputs where (output.firstChannel..<output.firstChannel + output.channels).contains(where: oldChannels.contains) {
+            delays[output.id] = oldDelay
+        }
+        deviceDelays = delays
+    }
+
+    func delay(for uid: String) -> Double { deviceDelays[uid] ?? 0 }
+    func setDelay(_ uid: String, _ ms: Double) {
+        deviceDelays[uid] = min(Self.maxDelay, max(0, ms.isFinite ? ms.rounded() : 0))
+    }
+    func adjustDelay(_ uid: String, by amount: Double) { setDelay(uid, delay(for: uid) + amount) }
+    /// Nudges the selected speaker (keyboard shortcuts).
+    func adjustSelectedDelay(by amount: Double) { if let uid = selectedOutput?.id { adjustDelay(uid, by: amount) } }
+
+    /// Per-channel delays in frames, from each speaker's delay and the channels it occupies.
+    private func channelDelayFrames(sampleRate: Double) -> [UInt32] {
+        var frames = [UInt32](repeating: 0, count: maxChannels)
+        for output in outputs {
+            let value = UInt32((delay(for: output.id) * sampleRate / 1000).rounded())
+            for channel in output.firstChannel..<min(maxChannels, output.firstChannel + output.channels) { frames[channel] = value }
+        }
+        return frames
+    }
+    private func applyDelays() { guard let engine else { return }; engine.ring.setChannelDelays(channelDelayFrames(sampleRate: engine.sampleRate)) }
+
     func setOutputVolume(_ uid: String, _ value: Double) {
-        guard let index = outputVolumes.firstIndex(where: { $0.id == uid }) else { return }
-        volumeWriter.set(outputVolumes[index].deviceID, value)
-        outputVolumes[index].value = value
+        guard let index = outputs.firstIndex(where: { $0.id == uid }) else { return }
+        volumeWriter.set(outputs[index].deviceID, value)
+        outputs[index].volume = value
     }
 
     func refreshDevices() {
@@ -690,7 +745,7 @@ private final class SyncDelayModel: ObservableObject {
                     stop(); hasError = true; status = "A selected device disconnected. Reconnect it and press Start Sync."
                 }
             } else if !hasError || status.hasPrefix("A selected device") { hasError = false; status = "Ready to connect" }
-            reloadOutputVolumes()
+            reloadOutputs()
         } catch { hasError = true; status = error.localizedDescription }
     }
 
@@ -719,8 +774,6 @@ private final class SyncDelayModel: ObservableObject {
         }
     }
 
-    private var channelMask: UInt32 { delayedChannels.filter { $0 < 32 }.reduce(0) { $0 | (1 << UInt32($1)) } }
-
     /// Stops the current engine on the audio queue and invalidates any start still in flight.
     private func tearDownEngine() {
         engineGeneration += 1
@@ -739,12 +792,9 @@ private final class SyncDelayModel: ObservableObject {
             guard inputs >= 2 else { throw NSError(domain: "SyncDelay", code: 1, userInfo: [NSLocalizedDescriptionKey: "The selected input is not stereo."]) }
             let outputs = try channelCount(outputID, scope: kAudioDevicePropertyScopeOutput)
             guard outputs >= 2 else { throw NSError(domain: "SyncDelay", code: 1, userInfo: [NSLocalizedDescriptionKey: "The selected output has fewer than two channels."]) }
-            guard !delayedChannels.isEmpty else { throw NSError(domain: "SyncDelay", code: 1, userInfo: [NSLocalizedDescriptionKey: "Choose at least one output channel to delay."]) }
-            guard delayedChannels.allSatisfy({ $0 < Int(outputs) }) else {
-                throw NSError(domain: "SyncDelay", code: 1, userInfo: [NSLocalizedDescriptionKey: "Delayed channels must be within the output's \(outputs) channels (0 through \(outputs - 1))."])
-            }
             let sampleRate = 48_000.0
-            let engine = Engine(channelMask: channelMask, sampleRate: sampleRate, delayFrames: UInt32((delayMS * sampleRate / 1000).rounded()))
+            if self.outputs.isEmpty { reloadOutputs() }
+            let engine = Engine(sampleRate: sampleRate, channelDelays: channelDelayFrames(sampleRate: sampleRate))
             engine.ring.setGain(gainValue)
             engine.eq.set(gains: appliedGains, enabled: eqEnabled)
             let generation = engineGeneration
@@ -777,12 +827,6 @@ private final class SyncDelayModel: ObservableObject {
     }
 
     func stop() { tearDownEngine(); hasError = false; status = "Stopped · your settings are saved" }
-    func adjustDelay(_ amount: Double) { delayMS += amount }
-    func resetDelay() { delayMS = Self.defaultDelay }
-    func toggleChannel(_ channel: Int) {
-        if delayedChannels.contains(channel) { delayedChannels.remove(channel) } else { delayedChannels.insert(channel) }
-    }
-    private func applyDelay() { guard let engine else { return }; engine.ring.setDelay(UInt32((delayMS * engine.sampleRate / 1000).rounded())) }
     private var gainValue: Float { muted ? 0 : Float(volume * volume) } // squared for a natural-feeling taper
     private func applyGain() { engine?.ring.setGain(gainValue) }
     private func applyEQ() { engine?.eq.set(gains: appliedGains, enabled: eqEnabled) }
@@ -813,7 +857,6 @@ private final class SyncDelayModel: ObservableObject {
         if autoSteps % 5 == 0 { liveGains = appliedGains }
     }
 
-    private func applyChannels() { engine?.ring.setChannelMask(channelMask) }
 
     /// True when a Sync Delay window is on screen and not fully covered. The menu bar item doesn't count.
     private var windowVisible: Bool {
@@ -928,6 +971,94 @@ private struct ClearInitialFocus: NSViewRepresentable {
     func updateNSView(_ nsView: NSView, context: Context) {}
 }
 
+/// A small dot beside the status: green and gently pulsing while in sync.
+private struct StatusDot: View {
+    let running: Bool, connecting: Bool, error: Bool
+    @State private var pulse = false
+    private var color: Color { error ? .red : running ? .green : connecting ? .orange : Color.secondary.opacity(0.5) }
+    var body: some View {
+        Circle().fill(color).frame(width: 8, height: 8)
+            .overlay(Circle().stroke(color.opacity(running ? 0.5 : 0), lineWidth: 6).scaleEffect(pulse ? 1.6 : 0.6).opacity(pulse ? 0 : 1))
+            .animation(running ? .easeOut(duration: 1.6).repeatForever(autoreverses: false) : .default, value: pulse)
+            .onAppear { pulse = true }
+            .onChange(of: running) { _ in pulse.toggle(); DispatchQueue.main.async { pulse = true } }
+            .animation(.easeInOut(duration: 0.25), value: color)
+    }
+}
+
+/// One speaker: its delay (the main control) and its hardware volume.
+private struct SpeakerRow: View {
+    @ObservedObject var model: SyncDelayModel
+    let output: OutputDevice
+    let selected: Bool
+
+    private var delay: Binding<Double> {
+        Binding(get: { model.delay(for: output.id) }, set: { model.setDelay(output.id, $0) })
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Image(systemName: output.symbol)
+                    .foregroundStyle(selected ? Color.accentColor : .secondary)
+                    .frame(width: 22)
+                Text(output.name).fontWeight(.medium).lineLimit(1).truncationMode(.tail).help(output.name)
+                Spacer(minLength: 8)
+                HStack(spacing: 3) {
+                    TextField("", value: delay, format: .number.precision(.fractionLength(0)))
+                        .textFieldStyle(.plain)
+                        .multilineTextAlignment(.trailing)
+                        .font(.system(.title3, design: .rounded).weight(.semibold).monospacedDigit())
+                        .foregroundStyle(model.delay(for: output.id) > 0 ? Color.primary : Color.secondary)
+                        .frame(width: 56)
+                    Text("ms").font(.callout).foregroundStyle(.secondary)
+                }
+            }
+            HStack(spacing: 6) {
+                Text("Delay").font(.callout).foregroundStyle(.secondary).frame(width: 50, alignment: .leading)
+                NudgeButton(symbol: "minus") { model.adjustDelay(output.id, by: -1) }.help("−1 ms (⌥-click for −5)")
+                Slider(value: delay, in: 0...1_000).labelsHidden()
+                NudgeButton(symbol: "plus") { model.adjustDelay(output.id, by: 1) }.help("+1 ms (⌥-click for +5)")
+            }
+            HStack(spacing: 6) {
+                Text("Volume").font(.callout).foregroundStyle(.secondary).frame(width: 50, alignment: .leading)
+                if let volume = output.volume {
+                    Image(systemName: "speaker.fill").font(.caption).foregroundStyle(.tertiary).frame(width: 20)
+                    Slider(value: Binding(get: { volume }, set: { model.setOutputVolume(output.id, $0) }), in: 0...1).labelsHidden()
+                    Text("\(Int((volume * 100).rounded()))%")
+                        .monospacedDigit().font(.callout).foregroundStyle(.secondary).frame(width: 38, alignment: .trailing)
+                } else {
+                    Text("Set on the device").font(.callout).foregroundStyle(.tertiary)
+                }
+            }
+        }
+        .padding(.vertical, 4)
+        .contentShape(Rectangle())
+        .onTapGesture { model.selectedOutputUID = output.id }
+        .animation(.easeOut(duration: 0.15), value: selected)
+    }
+}
+
+/// A small round −/+ button; ⌥-click steps by 5 instead of 1.
+private struct NudgeButton: View {
+    let symbol: String
+    let action: () -> Void
+    @State private var pressed = false
+    var body: some View {
+        Button {
+            if NSEvent.modifierFlags.contains(.option) { for _ in 0..<5 { action() } } else { action() }
+        } label: {
+            Image(systemName: symbol)
+                .font(.system(size: 10, weight: .bold))
+                .frame(width: 20, height: 20)
+                .background(Circle().fill(.quaternary))
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .foregroundStyle(.secondary)
+    }
+}
+
 /// The two level bars watch the meter on their own, so meter updates don't redraw the rest of the window.
 private struct MeterRow: View {
     @ObservedObject var meter: MeterModel
@@ -959,13 +1090,15 @@ private struct MenuBarContent: View {
             Button("Start Sync") { model.start() }
         }
         Divider()
-        Menu("Delay: \(Int(model.delayMS.rounded())) ms") {
-            Button("+5 ms") { model.adjustDelay(5) }
-            Button("+1 ms") { model.adjustDelay(1) }
-            Button("−1 ms") { model.adjustDelay(-1) }
-            Button("−5 ms") { model.adjustDelay(-5) }
-            Divider()
-            Button("Reset to \(Int(SyncDelayModel.defaultDelay)) ms") { model.resetDelay() }
+        ForEach(model.outputs) { output in
+            Menu("\(output.name): \(Int(model.delay(for: output.id))) ms") {
+                Button("+5 ms") { model.adjustDelay(output.id, by: 5) }
+                Button("+1 ms") { model.adjustDelay(output.id, by: 1) }
+                Button("−1 ms") { model.adjustDelay(output.id, by: -1) }
+                Button("−5 ms") { model.adjustDelay(output.id, by: -5) }
+                Divider()
+                Button("No delay") { model.setDelay(output.id, 0) }
+            }
         }
         Toggle("Mute", isOn: $model.muted)
         Divider()
@@ -1015,30 +1148,22 @@ private struct ContentView: View {
                 }
             }
 
-            Section("Delay") {
-                LabeledContent("Amount") {
-                    HStack(spacing: 4) {
-                        TextField("", value: $model.delayMS, format: .number.precision(.fractionLength(0)))
-                            .multilineTextAlignment(.trailing).frame(width: 64)
-                        Text("ms").foregroundStyle(.secondary)
+            Section {
+                if model.outputs.isEmpty {
+                    Text(model.outputUID.isEmpty ? "Choose an output above to see its speakers." : "No speakers found in this output.")
+                        .foregroundStyle(.secondary)
+                } else {
+                    ForEach(model.outputs) { output in
+                        SpeakerRow(model: model, output: output, selected: output.id == model.selectedOutput?.id)
                     }
                 }
-                Slider(value: $model.delayMS, in: 0...1_000, step: 1)
-                HStack {
-                    Button("−5") { model.adjustDelay(-5) }.keyboardShortcut(.leftArrow, modifiers: [.command, .option])
-                    Button("−1") { model.adjustDelay(-1) }.keyboardShortcut(.leftArrow, modifiers: .command)
-                    Button("+1") { model.adjustDelay(1) }.keyboardShortcut(.rightArrow, modifiers: .command)
-                    Button("+5") { model.adjustDelay(5) }.keyboardShortcut(.rightArrow, modifiers: [.command, .option])
-                    Spacer()
-                    Button("Reset") { model.resetDelay() }
-                }
-                LabeledContent("Delayed channels") {
-                    HStack(spacing: 4) {
-                        ForEach(0..<model.outputChannelCount, id: \.self) { channel in
-                            Toggle("\(channel)", isOn: Binding(get: { model.delayedChannels.contains(channel) }, set: { _ in model.toggleChannel(channel) }))
-                                .toggleStyle(.button)
-                        }
-                    }
+            } header: {
+                Text("Speakers")
+            } footer: {
+                if model.outputs.count > 1 {
+                    Text("Delay whichever speaker plays first until it lines up with the slowest one; that one usually stays at 0. ⌘← ⌘→ nudge the highlighted speaker by 1 ms (add ⌥ for 5).")
+                        .font(.caption).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
 
@@ -1061,21 +1186,9 @@ private struct ContentView: View {
                 }
             }
 
-            if !model.outputVolumes.isEmpty {
-                Section("Output levels") {
-                    ForEach(model.outputVolumes) { output in
-                        HStack(spacing: 10) {
-                            Text(output.name).lineLimit(1).truncationMode(.tail).frame(width: 175, alignment: .leading).help(output.name)
-                            Slider(value: Binding(get: { output.value }, set: { model.setOutputVolume(output.id, $0) }), in: 0...1)
-                            Text("\(Int((output.value * 100).rounded()))%")
-                                .monospacedDigit().foregroundStyle(.secondary).frame(width: 40, alignment: .trailing)
-                        }
-                    }
-                }
-            }
-
             Section {
                 HStack {
+                    StatusDot(running: model.isRunning, connecting: model.isConnecting, error: model.hasError)
                     Text(model.status)
                         .font(.callout)
                         .foregroundStyle(model.hasError ? Color.red : Color.secondary)
@@ -1152,8 +1265,18 @@ private struct ContentView: View {
         .formStyle(.grouped)
         .frame(width: 360)
         }
-        .frame(height: 624 + (model.outputVolumes.isEmpty ? 0 : 70 + CGFloat(model.outputVolumes.count) * 34) + (updater.availableVersion == nil ? 0 : 44) + (updater.message == nil ? 0 : 24))
+        .frame(height: max(470, 420 + CGFloat(max(1, model.outputs.count)) * 112 + (model.outputs.count > 1 ? 40 : 0) + (model.isRunning ? 36 : 0)) + (updater.availableVersion == nil ? 0 : 44) + (updater.message == nil ? 0 : 24))
         .background(ClearInitialFocus())
+        .background {
+            // Keyboard nudges for the highlighted speaker.
+            ZStack {
+                Button("") { model.adjustSelectedDelay(by: -5) }.keyboardShortcut(.leftArrow, modifiers: [.command, .option])
+                Button("") { model.adjustSelectedDelay(by: -1) }.keyboardShortcut(.leftArrow, modifiers: .command)
+                Button("") { model.adjustSelectedDelay(by: 1) }.keyboardShortcut(.rightArrow, modifiers: .command)
+                Button("") { model.adjustSelectedDelay(by: 5) }.keyboardShortcut(.rightArrow, modifiers: [.command, .option])
+            }
+            .opacity(0).allowsHitTesting(false)
+        }
         .onAppear { NSApp.setActivationPolicy(.regular) }
     }
 }
@@ -1188,6 +1311,8 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
             if !othersOpen { NSApp.setActivationPolicy(.accessory) }
         }
         Task { @MainActor in Updater.shared.check() }
+        // The app can run in the menu bar for weeks, so look again once a day too.
+        Timer.scheduledTimer(withTimeInterval: 24 * 60 * 60, repeats: true) { _ in Task { @MainActor in Updater.shared.check() } }
     }
 }
 

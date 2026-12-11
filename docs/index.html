@@ -101,7 +101,7 @@
 <section id="why">
   <div class="wrap">
     <h2>Why Bluetooth sounds like an echo</h2>
-    <p class="sub">macOS can play to several outputs at once, but a Bluetooth speaker usually arrives 150–300 ms behind your built-in speakers. Sync Delay holds back the faster speakers by exactly that much, so everything lands together.</p>
+    <p class="sub">macOS can play to several outputs at once, but a Bluetooth speaker usually arrives 150–300 ms behind your built-in speakers. Sync Delay holds back the faster speakers by exactly that much, so everything lands together. Every speaker gets its own delay, so it works with as many devices as you connect.</p>
   </div>
 </section>
 
@@ -110,12 +110,12 @@
     <h2>Everything you need, nothing you don't</h2>
     <p class="sub">A small native app that sits quietly in the background.</p>
     <div class="grid">
-      <div class="card"><h3>Millisecond tuning</h3><p>Slide, type or nudge the delay by 1 ms while music plays, and tune by ear until drum hits line up.</p></div>
-      <div class="card"><h3>Pick which speakers wait</h3><p>Choose the delayed channels with a click. Changes apply instantly, with no restart.</p></div>
+      <div class="card"><h3>A delay for every speaker</h3><p>Each speaker gets its own slider. Slide, type or nudge by 1 ms while music plays until every drum hit lines up.</p></div>
+      <div class="card"><h3>Lives in your menu bar</h3><p>Close the window and the music keeps playing in sync. Start, stop, nudge or mute from the menu bar icon.</p></div>
       <div class="card"><h3>Volume for each speaker</h3><p>A master volume and mute, plus a hardware level for every device, so you can balance a loud speaker against a quiet laptop.</p></div>
       <div class="card"><h3>Equalizer with presets</h3><p>Six bands and eight presets, from Bass Boost to Podcast, or dial in your own curve.</p></div>
       <div class="card"><h3>Auto EQ</h3><p>Listens to each song as it plays and gently steers it toward the preset you picked. Changes glide in, with no jumps.</p></div>
-      <div class="card"><h3>Updates itself</h3><p>New versions show up in the app with one-click install. Settings are always remembered.</p></div>
+      <div class="card"><h3>Updates itself</h3><p>New versions show up in the app with one-click install. It reconnects on its own after sleep, and remembers every setting.</p></div>
     </div>
   </div>
 </section>
@@ -130,7 +130,7 @@
       <li><strong>Make an Aggregate Device.</strong> Open <em>Audio MIDI Setup</em>, click <strong>+ → Create Aggregate Device</strong>, and tick your MacBook speakers and your Bluetooth speaker. Turn on <em>Drift Correction</em> for the Bluetooth speaker.</li>
       <li><strong>Set your Mac's output to BlackHole 2ch</strong> in System Settings → Sound.</li>
       <li><strong>Open Sync Delay</strong>, choose BlackHole as the input and your aggregate as the output, and press <strong>Start</strong>. Allow microphone access when asked, because macOS needs it to read from BlackHole.</li>
-      <li><strong>Tune the delay</strong> until everything sounds like one speaker. ⌘← and ⌘→ nudge it by 1 ms.</li>
+      <li><strong>Tune each speaker.</strong> Leave the slowest one (usually Bluetooth) at 0 and add delay to the others until everything sounds like one speaker. ⌘← and ⌘→ nudge the highlighted speaker by 1 ms. Close the window when you're done; sync keeps running in the menu bar.</li>
     </ol>
     <p class="note"><strong>First launch:</strong> Sync Delay isn't notarized by Apple yet, so right-click the app, choose <strong>Open</strong>, then <strong>Open</strong> again. You only need to do this once.</p>
   </div>
@@ -152,7 +152,7 @@
     </div>
     <p class="blurb"><strong>Built this because my MacBook and Bluetooth speaker refused to play in time. Figured I'm not the only one.</strong><br>
       Questions, bugs, or ideas? <a href="https://github.com/leviholliday/sync-delay/issues">Open an issue</a> or reach out any time.</p>
-    <p class="legal">MIT licensed · Not affiliated with Apple or Existential Audio</p>
+    <p class="legal">Thanks to <a href="https://github.com/younghj">Tommy Jung</a> for background mode and the freeze fixes · MIT licensed · Not affiliated with Apple or Existential Audio</p>
   </div>
 </footer>
 

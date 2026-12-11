@@ -12,37 +12,42 @@
 
 macOS can send audio to more than one output with a Multi-Output or Aggregate Device, but the outputs rarely arrive together. Bluetooth speakers typically lag the built-in speakers by 150–300 ms, which turns music into an echo.
 
-Sync Delay fixes that by delaying the *faster* speakers until they line up with the slow ones.
+Sync Delay fixes that by delaying the *faster* speakers until they line up with the slow ones. Each speaker gets its own delay, so it works with two, three or more devices at once, even when they all lag by different amounts.
 
 ## Features
 
-- **Per-channel delay** — pick which output channels get delayed (e.g. the MacBook speakers) and tune the offset to the millisecond, live, by ear.
+- **A delay for every speaker** — each device in your output gets its own delay slider, tuned to the millisecond, live, by ear.
+- **Runs in the background** — close the window and sync keeps playing. A menu bar icon has Start/Stop, per-speaker delay nudges, mute, and Quit.
 - **Master volume and mute** — smooth, click-free gain on everything Sync Delay plays.
 - **Per-speaker volume** — set the hardware volume of each device inside your aggregate output, right from the app.
 - **6-band equalizer with presets** — Flat, Bass Boost, Vocal, Rock, Electronic, Acoustic, Podcast, Late Night, or your own curve.
 - **Auto EQ** — listens to the song as it plays and gradually adjusts the bands so each track lands on the sound of the preset you chose.
-- **Built-in updates**: new releases install from inside the app.
+- **Built-in updates** — new releases install from inside the app.
+- **Reconnects on its own** after sleep or if a speaker drops out.
 - **Level meters**, hot-plug device detection, start-on-launch, and all settings remembered.
 
 ## How it works
 
 ```
 Apps ──▶ BlackHole 2ch ──▶ Sync Delay ──▶ Aggregate Device
-         (system output)   (EQ + delay)    ├─ ch 0-1  MacBook speakers  (delayed)
-                                           └─ ch 2-3  Bluetooth speaker (live)
+         (system output)   (EQ + delay)    ├─ MacBook speakers   delay 220 ms
+                                           ├─ Bluetooth speaker  delay 0 ms
+                                           └─ TV over HDMI       delay 90 ms
 ```
 
-Sync Delay captures system audio from [BlackHole](https://github.com/ExistentialAudio/BlackHole), runs it through the EQ, and writes it to every channel of an aggregate device. Channels you mark as delayed read from further back in a lock-free ring buffer.
+Sync Delay captures system audio from [BlackHole](https://github.com/ExistentialAudio/BlackHole), runs it through the EQ, and writes it to every channel of an aggregate device. Each speaker's channels read from their own point further back in a lock-free ring buffer, so every speaker can lag by a different amount.
 
 ## Setup
 
 1. **Install BlackHole 2ch**: `brew install blackhole-2ch` (or download from [existential.audio](https://existential.audio/blackhole/)).
-2. **Create an Aggregate Device** in **Audio MIDI Setup** (`/Applications/Utilities`): click **+ → Create Aggregate Device** and tick your speakers — for example *MacBook Speakers* and your Bluetooth speaker. Set the built-in speakers as the clock source and enable **Drift Correction** on the others. The order you tick them sets the channel numbers (first device = channels 0-1, second = 2-3).
+2. **Create an Aggregate Device** in **Audio MIDI Setup** (`/Applications/Utilities`): click **+ → Create Aggregate Device** and tick your speakers — for example *MacBook Speakers* and your Bluetooth speaker. Set the built-in speakers as the clock source and enable **Drift Correction** on the others.
 3. **Set your Mac's sound output to BlackHole 2ch** (System Settings → Sound → Output).
 4. **Open Sync Delay**, choose *BlackHole 2ch* as the input and your aggregate as the output, and press **Start** (⌘↩). Allow microphone access when asked — macOS requires it to read from BlackHole.
-5. **Tune**: light up the channels of the speaker that plays *early* and adjust the delay until clicks and drum hits land together. ⌘← / ⌘→ nudge by 1 ms; ⌥⌘← / ⌥⌘→ by 5 ms.
+5. **Tune**: under **Speakers**, leave the slowest speaker (usually Bluetooth) at 0 and raise the delay on each of the others until clicks and drum hits land together. Click a speaker to highlight it; ⌘← / ⌘→ nudge it by 1 ms, ⌥⌘← / ⌥⌘→ by 5 ms.
 
-> **Volume tip:** once the system output is BlackHole, the menu-bar volume no longer reaches your speakers. Use the **Output levels** sliders in Sync Delay to set each speaker's volume.
+Closing the window keeps sync running in the menu bar. Click the menu bar icon to reopen the window or quit.
+
+> **Volume tip:** once the system output is BlackHole, the menu-bar volume no longer reaches your speakers. Use the **Volume** slider on each speaker in Sync Delay to set each speaker's volume.
 
 ## Install
 
@@ -68,7 +73,7 @@ This compiles `sync-delay.swift` into `Sync Delay.app`. The whole app is a singl
 
 ## Updates
 
-Sync Delay checks this repo's latest release each time it launches. When a newer version exists, an **Install & Relaunch** button appears in the window; it downloads the release, replaces the app in place and reopens it. You can also check any time from the app menu: **Sync Delay → Check for Updates…**
+Sync Delay checks this repo's latest release each time it launches, and once a day while it keeps running. When a newer version exists, an **Install & Relaunch** button appears in the window; it downloads the release, replaces the app in place and reopens it. You can also check any time from **Sync Delay → Check for Updates…** or the menu bar icon.
 
 ### Publishing a new version (maintainers)
 
@@ -84,11 +89,15 @@ The script bumps the version in `SyncDelay-Info.plist`, builds and zips the app,
 | --- | --- |
 | Silence | Make sure the Mac's sound output is BlackHole 2ch and something is playing; check the Level meter. |
 | "Microphone access is required" | System Settings → Privacy & Security → Microphone → enable Sync Delay. |
-| Delayed channels error | Your aggregate has fewer channels than selected — light only channels that exist. |
-| Still out of sync | The *early* speaker must be the delayed one. Try lighting the other speaker's channels instead. |
+| A speaker is missing under Speakers | It's disconnected or not part of the aggregate. Reconnect it, check Audio MIDI Setup, then click **Refresh Devices**. |
+| Still out of sync | The *early* speaker is the one to delay. If adding delay makes it worse, set that speaker back to 0 and delay the other one instead. |
 | Crackles | Enable Drift Correction for non-clock devices in Audio MIDI Setup. |
 
 For diagnostics, launch with `SYNCDELAY_DEBUG=1` to log buffer underruns/overruns.
+
+## Thanks
+
+- **[Tommy Jung](https://github.com/younghj)** made Sync Delay run in the background with a menu bar icon, fixed the UI freezes, added automatic reconnecting after sleep and dropouts, and made reopening the app bring back its window instead of starting a second copy.
 
 ## License
 
