@@ -43,7 +43,7 @@ Sync Delay captures system audio from [BlackHole](https://github.com/Existential
 2. **Create an Aggregate Device** in **Audio MIDI Setup** (`/Applications/Utilities`): click **+ → Create Aggregate Device** and tick your speakers — for example *MacBook Speakers* and your Bluetooth speaker. Set the built-in speakers as the clock source and enable **Drift Correction** on the others.
 3. **Set your Mac's sound output to BlackHole 2ch** (System Settings → Sound → Output).
 4. **Open Sync Delay**, choose *BlackHole 2ch* as the input and your aggregate as the output, and press **Start** (⌘↩). Allow microphone access when asked — macOS requires it to read from BlackHole.
-5. **Tune**: under **Speakers**, leave the slowest speaker (usually Bluetooth) at 0 and raise the delay on each of the others until clicks and drum hits land together. Click a speaker to highlight it; ⌘← / ⌘→ nudge it by 1 ms, ⌥⌘← / ⌥⌘→ by 5 ms.
+5. **Tune**: under **Speakers**, leave the slowest speaker (usually Bluetooth) at 0 and raise the delay on each of the others until clicks and drum hits land together. Use the **−10 / −5 / −1** and **+1 / +5 / +10** buttons, drag the slider, or click the number to type an exact value. On the keyboard, click a speaker to highlight it; ⌘← / ⌘→ nudge it by 1 ms, ⌥⌘← / ⌥⌘→ by 5 ms and ⇧⌘← / ⇧⌘→ by 10 ms.
 
 Closing the window keeps sync running in the menu bar. Click the menu bar icon to reopen the window or quit.
 
@@ -78,10 +78,10 @@ Sync Delay checks this repo's latest release each time it launches, and once a d
 ### Publishing a new version (maintainers)
 
 ```bash
-./release.sh 1.4 "Short description of what changed"
+./release.sh 1.6 "Short description of what changed"
 ```
 
-The script bumps the version in `SyncDelay-Info.plist`, builds and zips the app, commits, tags `v1.4`, pushes, creates the GitHub release with `Sync-Delay.zip` attached, and updates your local `/Applications` copy. Every installed copy picks it up on its next launch. Omit the notes to have GitHub generate them from commits.
+The script bumps the version in `SyncDelay-Info.plist`, builds and zips the app, commits, tags `v1.6`, pushes, creates the GitHub release with `Sync-Delay.zip` attached, and updates your local `/Applications` copy. Every installed copy picks it up on its next launch. Omit the notes to have GitHub generate them from commits.
 
 ## Troubleshooting
 
