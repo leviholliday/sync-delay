@@ -449,15 +449,15 @@ private final class HardwareVolumeWriter: @unchecked Sendable {
 
 // MARK: Updates from GitHub Releases
 
-/// This build is a fork with local changes, so it never installs the upstream binary over itself.
-/// It only reports that upstream has a newer release; `update-from-upstream.sh` merges and rebuilds.
 @MainActor
 private final class Updater: ObservableObject {
     static let shared = Updater()
     static let repo = "leviholliday/sync-delay"
 
     @Published var availableVersion: String?
+    @Published var isInstalling = false
     @Published var message: String?
+    private var downloadURL: URL?
 
     var currentVersion: String { Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0" }
 
@@ -477,10 +477,14 @@ private final class Updater: ObservableObject {
                 request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
                 let (data, _) = try await URLSession.shared.data(for: request)
                 guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-                      let tag = json["tag_name"] as? String else { throw URLError(.badServerResponse) }
+                      let tag = json["tag_name"] as? String,
+                      let assets = json["assets"] as? [[String: Any]],
+                      let zip = assets.first(where: { ($0["name"] as? String)?.hasSuffix(".zip") == true }),
+                      let urlString = zip["browser_download_url"] as? String else { throw URLError(.badServerResponse) }
                 let version = tag.hasPrefix("v") ? String(tag.dropFirst()) : tag
                 if Self.isNewer(version, than: currentVersion) {
-                    availableVersion = version; message = nil
+                    availableVersion = version; downloadURL = URL(string: urlString); message = nil
+                    if ProcessInfo.processInfo.environment["SYNCDELAY_TEST_UPDATE"] != nil { install() }
                 } else {
                     availableVersion = nil
                     if userInitiated { message = "Sync Delay \(currentVersion) is the latest version." }
@@ -491,8 +495,41 @@ private final class Updater: ObservableObject {
         }
     }
 
-    func openReleasePage() {
-        NSWorkspace.shared.open(URL(string: "https://github.com/\(Self.repo)/releases/latest")!)
+    /// Downloads the release zip, then a helper shell swaps the bundle in place once this process exits and relaunches it.
+    func install() {
+        guard let downloadURL, !isInstalling else { return }
+        isInstalling = true; message = "Downloading update…"
+        Task {
+            do {
+                let (file, _) = try await URLSession.shared.download(from: downloadURL)
+                let work = FileManager.default.temporaryDirectory.appendingPathComponent("SyncDelayUpdate-\(UUID().uuidString)")
+                try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
+                let zip = work.appendingPathComponent("update.zip")
+                try FileManager.default.moveItem(at: file, to: zip)
+                let unzip = Process()
+                unzip.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
+                unzip.arguments = ["-x", "-k", zip.path, work.path]
+                try unzip.run(); unzip.waitUntilExit()
+                guard unzip.terminationStatus == 0,
+                      let newApp = try FileManager.default.contentsOfDirectory(at: work, includingPropertiesForKeys: nil).first(where: { $0.pathExtension == "app" })
+                else { throw NSError(domain: "SyncDelay", code: 1, userInfo: [NSLocalizedDescriptionKey: "The update archive is invalid."]) }
+
+                let destination = Bundle.main.bundleURL.path
+                let script = """
+                while kill -0 \(ProcessInfo.processInfo.processIdentifier) 2>/dev/null; do sleep 0.2; done
+                rm -rf "$DEST" && mv "$NEW" "$DEST" && xattr -dr com.apple.quarantine "$DEST"
+                open "$DEST"
+                """
+                let swap = Process()
+                swap.executableURL = URL(fileURLWithPath: "/bin/sh")
+                swap.arguments = ["-c", script]
+                swap.environment = ["DEST": destination, "NEW": newApp.path, "PATH": "/usr/bin:/bin:/usr/sbin"]
+                try swap.run()
+                NSApplication.shared.terminate(nil)
+            } catch {
+                isInstalling = false; message = "Update failed: \(error.localizedDescription)"
+            }
+        }
     }
 }
 
@@ -1052,14 +1089,11 @@ private struct ContentView: View {
                 }
                 if let version = updater.availableVersion {
                     HStack {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Label("Sync Delay \(version) is available upstream", systemImage: "arrow.down.circle")
-                                .font(.callout)
-                            Text("Merge it into your build with update-from-upstream.sh.")
-                                .font(.caption).foregroundStyle(.secondary)
-                        }
+                        Label("Sync Delay \(version) is available", systemImage: "arrow.down.circle")
+                            .font(.callout)
                         Spacer()
-                        Button("View Release") { updater.openReleasePage() }
+                        Button(updater.isInstalling ? "Installing…" : "Install & Relaunch") { updater.install() }
+                            .disabled(updater.isInstalling)
                     }
                 }
                 if let message = updater.message {
@@ -1118,7 +1152,7 @@ private struct ContentView: View {
         .formStyle(.grouped)
         .frame(width: 360)
         }
-        .frame(height: 624 + (model.outputVolumes.isEmpty ? 0 : 70 + CGFloat(model.outputVolumes.count) * 34) + (updater.availableVersion == nil ? 0 : 60) + (updater.message == nil ? 0 : 24))
+        .frame(height: 624 + (model.outputVolumes.isEmpty ? 0 : 70 + CGFloat(model.outputVolumes.count) * 34) + (updater.availableVersion == nil ? 0 : 44) + (updater.message == nil ? 0 : 24))
         .background(ClearInitialFocus())
         .onAppear { NSApp.setActivationPolicy(.regular) }
     }
