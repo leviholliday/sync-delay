@@ -925,6 +925,7 @@ private struct LevelBar: View {
                 Capsule().fill(.quaternary)
                 Capsule().fill(level > 0.985 ? Color.red : Color.green).frame(width: max(3, geo.size.width * CGFloat(level)))
                     .opacity(level > 0.01 ? 1 : 0)
+                    .animation(.linear(duration: 0.06), value: level)
             }
         }
         .frame(height: 5)
@@ -952,6 +953,7 @@ private struct EQBandSlider: View {
                 }
                 .frame(maxWidth: .infinity)
                 .contentShape(Rectangle())
+                .animation(isEnabled ? nil : .easeInOut(duration: 0.5), value: gain)
                 .gesture(DragGesture(minimumDistance: 0).onChanged { g in gain = min(12, max(-12, 12 - Double(g.location.y / h) * 24)) })
                 .onTapGesture(count: 2) { gain = 0 }
             }
@@ -986,6 +988,9 @@ private struct StatusDot: View {
     }
 }
 
+/// Springy animation shared by delay changes, so nudges and the number move together.
+private let nudgeAnimation = Animation.spring(response: 0.3, dampingFraction: 0.8)
+
 /// One speaker: its delay (the main control) and its hardware volume.
 private struct SpeakerRow: View {
     @ObservedObject var model: SyncDelayModel
@@ -994,6 +999,10 @@ private struct SpeakerRow: View {
 
     private var delay: Binding<Double> {
         Binding(get: { model.delay(for: output.id) }, set: { model.setDelay(output.id, $0) })
+    }
+    private func nudge(_ amount: Double) {
+        model.selectedOutputUID = output.id
+        withAnimation(nudgeAnimation) { model.adjustDelay(output.id, by: amount) }
     }
 
     var body: some View {
@@ -1004,21 +1013,17 @@ private struct SpeakerRow: View {
                     .frame(width: 22)
                 Text(output.name).fontWeight(.medium).lineLimit(1).truncationMode(.tail).help(output.name)
                 Spacer(minLength: 8)
-                HStack(spacing: 3) {
-                    TextField("", value: delay, format: .number.precision(.fractionLength(0)))
-                        .textFieldStyle(.plain)
-                        .multilineTextAlignment(.trailing)
-                        .font(.system(.title3, design: .rounded).weight(.semibold).monospacedDigit())
-                        .foregroundStyle(model.delay(for: output.id) > 0 ? Color.primary : Color.secondary)
-                        .frame(width: 56)
-                    Text("ms").font(.callout).foregroundStyle(.secondary)
-                }
+                DelayValue(value: delay, active: model.delay(for: output.id) > 0)
             }
             HStack(spacing: 6) {
                 Text("Delay").font(.callout).foregroundStyle(.secondary).frame(width: 50, alignment: .leading)
-                NudgeButton(symbol: "minus") { model.adjustDelay(output.id, by: -1) }.help("−1 ms (⌥-click for −5)")
                 Slider(value: delay, in: 0...1_000).labelsHidden()
-                NudgeButton(symbol: "plus") { model.adjustDelay(output.id, by: 1) }.help("+1 ms (⌥-click for +5)")
+            }
+            HStack(spacing: 4) {
+                Spacer().frame(width: 50)
+                ForEach([-10.0, -5, -1], id: \.self) { step in NudgeButton(step: step) { nudge(step) } }
+                Spacer(minLength: 8)
+                ForEach([1.0, 5, 10], id: \.self) { step in NudgeButton(step: step) { nudge(step) } }
             }
             HStack(spacing: 6) {
                 Text("Volume").font(.callout).foregroundStyle(.secondary).frame(width: 50, alignment: .leading)
@@ -1033,29 +1038,84 @@ private struct SpeakerRow: View {
             }
         }
         .padding(.vertical, 4)
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(Color.accentColor.opacity(selected ? 0.07 : 0))
+                .padding(.horizontal, -8).padding(.vertical, -2)
+        )
         .contentShape(Rectangle())
         .onTapGesture { model.selectedOutputUID = output.id }
-        .animation(.easeOut(duration: 0.15), value: selected)
+        .animation(.easeOut(duration: 0.2), value: selected)
     }
 }
 
-/// A small round −/+ button; ⌥-click steps by 5 instead of 1.
-private struct NudgeButton: View {
-    let symbol: String
-    let action: () -> Void
-    @State private var pressed = false
+/// The big delay number. It rolls to new values; click it to type an exact one.
+private struct DelayValue: View {
+    @Binding var value: Double
+    let active: Bool
+    @State private var editing = false
+    @State private var draft = 0.0
+    @FocusState private var focused: Bool
+
     var body: some View {
-        Button {
-            if NSEvent.modifierFlags.contains(.option) { for _ in 0..<5 { action() } } else { action() }
-        } label: {
-            Image(systemName: symbol)
-                .font(.system(size: 10, weight: .bold))
-                .frame(width: 20, height: 20)
-                .background(Circle().fill(.quaternary))
-                .contentShape(Circle())
+        HStack(alignment: .firstTextBaseline, spacing: 3) {
+            if editing {
+                TextField("", value: $draft, format: .number.precision(.fractionLength(0)))
+                    .textFieldStyle(.plain)
+                    .multilineTextAlignment(.trailing)
+                    .font(.system(.title3, design: .rounded).weight(.semibold).monospacedDigit())
+                    .frame(width: 60)
+                    .focused($focused)
+                    .onSubmit { commit() }
+                    .onChange(of: focused) { isFocused in if !isFocused { commit() } }
+                    .onExitCommand { editing = false }
+            } else {
+                Text("\(Int(value.rounded()))")
+                    .font(.system(.title3, design: .rounded).weight(.semibold).monospacedDigit())
+                    .foregroundStyle(active ? Color.primary : Color.secondary)
+                    .contentTransition(.numericText(countsDown: false))
+                    .frame(minWidth: 60, alignment: .trailing)
+                    .contentShape(Rectangle())
+                    .onTapGesture { draft = value; editing = true; DispatchQueue.main.async { focused = true } }
+                    .help("Click to type an exact delay")
+            }
+            Text("ms").font(.callout).foregroundStyle(.secondary)
         }
-        .buttonStyle(.plain)
+    }
+    private func commit() {
+        guard editing else { return }
+        editing = false
+        withAnimation(nudgeAnimation) { value = draft }
+    }
+}
+
+/// A small pill that steps the delay; it squishes when pressed and brightens on hover.
+private struct NudgeButton: View {
+    let step: Double
+    let action: () -> Void
+    @State private var hovering = false
+    var body: some View {
+        Button(action: action) {
+            Text(step > 0 ? "+\(Int(step))" : "−\(Int(-step))")
+                .font(.system(size: 11, weight: .semibold, design: .rounded).monospacedDigit())
+                .frame(minWidth: 30, minHeight: 20)
+                .padding(.horizontal, 2)
+                .background(Capsule().fill(hovering ? AnyShapeStyle(.tertiary) : AnyShapeStyle(.quaternary)))
+                .contentShape(Capsule())
+        }
+        .buttonStyle(SquishStyle())
         .foregroundStyle(.secondary)
+        .onHover { hovering = $0 }
+        .animation(.easeOut(duration: 0.12), value: hovering)
+        .help("\(step > 0 ? "Add" : "Remove") \(Int(abs(step))) ms")
+    }
+}
+
+private struct SquishStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed ? 0.88 : 1)
+            .animation(.spring(response: 0.2, dampingFraction: 0.6), value: configuration.isPressed)
     }
 }
 
@@ -1092,10 +1152,12 @@ private struct MenuBarContent: View {
         Divider()
         ForEach(model.outputs) { output in
             Menu("\(output.name): \(Int(model.delay(for: output.id))) ms") {
+                Button("+10 ms") { model.adjustDelay(output.id, by: 10) }
                 Button("+5 ms") { model.adjustDelay(output.id, by: 5) }
                 Button("+1 ms") { model.adjustDelay(output.id, by: 1) }
                 Button("−1 ms") { model.adjustDelay(output.id, by: -1) }
                 Button("−5 ms") { model.adjustDelay(output.id, by: -5) }
+                Button("−10 ms") { model.adjustDelay(output.id, by: -10) }
                 Divider()
                 Button("No delay") { model.setDelay(output.id, 0) }
             }
@@ -1154,14 +1216,14 @@ private struct ContentView: View {
                         .foregroundStyle(.secondary)
                 } else {
                     ForEach(model.outputs) { output in
-                        SpeakerRow(model: model, output: output, selected: output.id == model.selectedOutput?.id)
+                        SpeakerRow(model: model, output: output, selected: model.outputs.count > 1 && output.id == model.selectedOutput?.id)
                     }
                 }
             } header: {
                 Text("Speakers")
             } footer: {
                 if model.outputs.count > 1 {
-                    Text("Delay whichever speaker plays first until it lines up with the slowest one; that one usually stays at 0. ⌘← ⌘→ nudge the highlighted speaker by 1 ms (add ⌥ for 5).")
+                    Text("Delay whichever speaker plays first until it lines up with the slowest one; that one usually stays at 0. ⌘← ⌘→ nudge the highlighted speaker by 1 ms; add ⌥ for 5 or ⇧ for 10.")
                         .font(.caption).foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
@@ -1183,6 +1245,7 @@ private struct ContentView: View {
                 }
                 if model.isRunning {
                     MeterRow(meter: model.meter)
+                        .transition(.opacity.combined(with: .move(edge: .top)))
                 }
             }
 
@@ -1224,6 +1287,8 @@ private struct ContentView: View {
         }
         .formStyle(.grouped)
         .frame(width: 460)
+        .animation(.easeInOut(duration: 0.25), value: model.isRunning)
+        .animation(.easeInOut(duration: 0.25), value: model.outputs.map(\.id))
 
         Form {
             Section("Equalizer") {
@@ -1265,15 +1330,17 @@ private struct ContentView: View {
         .formStyle(.grouped)
         .frame(width: 360)
         }
-        .frame(height: max(470, 420 + CGFloat(max(1, model.outputs.count)) * 112 + (model.outputs.count > 1 ? 40 : 0) + (model.isRunning ? 36 : 0)) + (updater.availableVersion == nil ? 0 : 44) + (updater.message == nil ? 0 : 24))
+        .frame(height: max(470, 420 + CGFloat(max(1, model.outputs.count)) * 140 + (model.outputs.count > 1 ? 40 : 0) + (model.isRunning ? 36 : 0)) + (updater.availableVersion == nil ? 0 : 44) + (updater.message == nil ? 0 : 24))
         .background(ClearInitialFocus())
         .background {
             // Keyboard nudges for the highlighted speaker.
             ZStack {
-                Button("") { model.adjustSelectedDelay(by: -5) }.keyboardShortcut(.leftArrow, modifiers: [.command, .option])
-                Button("") { model.adjustSelectedDelay(by: -1) }.keyboardShortcut(.leftArrow, modifiers: .command)
-                Button("") { model.adjustSelectedDelay(by: 1) }.keyboardShortcut(.rightArrow, modifiers: .command)
-                Button("") { model.adjustSelectedDelay(by: 5) }.keyboardShortcut(.rightArrow, modifiers: [.command, .option])
+                Button("") { withAnimation(nudgeAnimation) { model.adjustSelectedDelay(by: -10) } }.keyboardShortcut(.leftArrow, modifiers: [.command, .shift])
+                Button("") { withAnimation(nudgeAnimation) { model.adjustSelectedDelay(by: -5) } }.keyboardShortcut(.leftArrow, modifiers: [.command, .option])
+                Button("") { withAnimation(nudgeAnimation) { model.adjustSelectedDelay(by: -1) } }.keyboardShortcut(.leftArrow, modifiers: .command)
+                Button("") { withAnimation(nudgeAnimation) { model.adjustSelectedDelay(by: 1) } }.keyboardShortcut(.rightArrow, modifiers: .command)
+                Button("") { withAnimation(nudgeAnimation) { model.adjustSelectedDelay(by: 5) } }.keyboardShortcut(.rightArrow, modifiers: [.command, .option])
+                Button("") { withAnimation(nudgeAnimation) { model.adjustSelectedDelay(by: 10) } }.keyboardShortcut(.rightArrow, modifiers: [.command, .shift])
             }
             .opacity(0).allowsHitTesting(false)
         }
